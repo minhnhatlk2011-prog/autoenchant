@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "autoanvil",
+  "version": "${version}",
+  "name": "AutoAnvil",
+  "description": "Tu dong ghep sach enchant len giap bang de.",
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["vn.example.autoanvil.AutoAnvilMod"]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": "1.21.11",
+    "fabric-api": "*"
+  }
+}
