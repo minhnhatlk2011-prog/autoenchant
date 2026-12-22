@@ -1,0 +1,596 @@
+package vn.example.autoanvil;
+
+import net.minecraft.block.BlockState;
+import net.minecraft.block.Blocks;
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.component.DataComponentTypes;
+import net.minecraft.component.type.LoreComponent;
+import net.minecraft.item.Item;
+import net.minecraft.item.ItemStack;
+import net.minecraft.item.Items;
+import net.minecraft.registry.tag.BlockTags;
+import net.minecraft.screen.AnvilScreenHandler;
+import net.minecraft.screen.CraftingScreenHandler;
+import net.minecraft.screen.GenericContainerScreenHandler;
+import net.minecraft.screen.ScreenHandler;
+import net.minecraft.screen.slot.SlotActionType;
+import net.minecraft.text.Text;
+import net.minecraft.util.Hand;
+import net.minecraft.util.hit.BlockHitResult;
+import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Direction;
+import net.minecraft.util.math.Vec3d;
+
+import java.text.Normalizer;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.function.Predicate;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+public class AutoPipeline {
+
+    enum Stage { IDLE, ORDER, CRAFT, ANVIL }
+
+    interface Step { boolean run(MinecraftClient mc, ScreenHandler h); }
+
+    // ---- cấu hình (menu chỉnh) ----
+    static boolean useOrder = true;
+    static boolean orderBooks = true;
+    static boolean orderBlocks = true;
+    static boolean useCraft = true;
+    static boolean pHelmet = true;
+    static boolean pChest = true;
+    static boolean pLegs = true;
+    static boolean pBoots = true;
+    static int sets = 1;
+    static boolean useAnvil = true;
+
+    // ---- trạng thái ----
+    private static Stage stage = Stage.IDLE;
+    private static int delay = 0;
+    private static final Deque<Step> steps = new ArrayDeque<>();
+
+    private static BlockPos openTarget = null;
+    private static boolean interacted = false;
+    private static int openWait = 0;
+    private static int openRetries = 0;
+
+    private static boolean cmdSent = false;
+    private static int waitTicks = 0;
+    private static int unknownTicks = 0;
+    private static int reopens = 0;
+    private static int claimClicks = 0;
+    private static int lastTotal = -1;
+    private static int strikes = 0;
+    private static final Set<String> doneOrders = new HashSet<>();
+
+    private static boolean planBuilt = false;
+    private static int clearTries = 0;
+    private static boolean anvilStarted = false;
+
+    private static final Pattern DROP = Pattern.compile("vut\\s*(\\d+)\\s*stack");
+    private static final Pattern UNCLAIMED = Pattern.compile("chua lay\\s*:?\\s*([0-9.,]+)");
+
+    private static final int[] HELMET = {1, 2, 3, 4, 6};
+    private static final int[] CHEST = {1, 3, 4, 5, 6, 7, 8, 9};
+    private static final int[] LEGS = {1, 2, 3, 4, 6, 7, 9};
+    private static final int[] BOOTS = {4, 6, 7, 9};
+
+    // ---------- điều khiển ----------
+
+    static boolean running() { return stage != Stage.IDLE; }
+
+    static void start(MinecraftClient mc) {
+        if (mc.player == null) return;
+        AutoAnvilMod.setEnabled(false);
+        steps.clear();
+        doneOrders.clear();
+        resetOpen();
+        cmdSent = false; waitTicks = 0; unknownTicks = 0; reopens = 0;
+        claimClicks = 0; lastTotal = -1; strikes = 0;
+        planBuilt = false; clearTries = 0; anvilStarted = false;
+        delay = 0;
+        msg(mc, "Auto: bắt đầu (bấm K để dừng)");
+        if (useOrder && (orderBooks || orderBlocks)) stage = Stage.ORDER;
+        else go(mc, afterOrder());
+    }
+
+    static void cancel(MinecraftClient mc) {
+        stage = Stage.IDLE;
+        steps.clear();
+        AutoAnvilMod.setEnabled(false);
+        if (mc.player != null) {
+            closeScreen(mc);
+            msg(mc, "Auto: đã dừng");
+        }
+    }
+
+    private static void abort(MinecraftClient mc, String why) {
+        stage = Stage.IDLE;
+        steps.clear();
+        AutoAnvilMod.setEnabled(false);
+        closeScreen(mc);
+        msg(mc, "Auto dừng: " + why);
+    }
+
+    private static void go(MinecraftClient mc, Stage s) {
+        stage = s;
+        resetOpen();
+        planBuilt = false;
+        if (s == Stage.IDLE) msg(mc, "Auto: hoàn tất");
+    }
+
+    private static Stage afterOrder() {
+        if (useCraft && !pieceList().isEmpty()) return Stage.CRAFT;
+        return afterCraft();
+    }
+
+    private static Stage afterCraft() {
+        return useAnvil ? Stage.ANVIL : Stage.IDLE;
+    }
+
+    // ---------- tick ----------
+
+    static void tick(MinecraftClient mc) {
+        if (stage == Stage.IDLE || mc.player == null) return;
+        if (delay > 0) { delay--; return; }
+        if (stage == Stage.ORDER) tickOrder(mc);
+        else if (stage == Stage.CRAFT) tickCraft(mc);
+        else if (stage == Stage.ANVIL) tickAnvil(mc);
+    }
+
+    // ---------- giai đoạn 1: /order ----------
+
+    private static void tickOrder(MinecraftClient mc) {
+        ScreenHandler h = mc.player.currentScreenHandler;
+        if (!(h instanceof GenericContainerScreenHandler)) {
+            if (mc.currentScreen != null) return;
+            if (!cmdSent) {
+                mc.player.networkHandler.sendChatCommand("order");
+                cmdSent = true;
+                waitTicks = 0;
+                delay = 15;
+                return;
+            }
+            if (++waitTicks > 100) abort(mc, "Không mở được menu /order");
+            return;
+        }
+        waitTicks = 0;
+        int top = top(h);
+        String title = mc.currentScreen == null ? "" : norm(mc.currentScreen.getTitle().getString());
+
+        // (a) menu quản lý đơn: có nút "Vứt N stack"
+        int dropSlot = -1;
+        int dropN = Integer.MAX_VALUE;
+        for (int i = 0; i < top; i++) {
+            ItemStack s = h.getSlot(i).getStack();
+            if (s.isEmpty()) continue;
+            Matcher m = DROP.matcher(nameOf(s));
+            if (m.find()) {
+                int n = toInt(m.group(1), 1);
+                if (n < dropN) { dropN = n; dropSlot = i; }
+            }
+        }
+        if (dropSlot != -1) {
+            unknownTicks = 0;
+            ItemStack btn = h.getSlot(dropSlot).getStack();
+            Matcher um = UNCLAIMED.matcher(loreOf(btn));
+            if (um.find() && toInt(um.group(1), -1) == 0) {
+                nextOrder(mc);
+                return;
+            }
+            if (invFree(h, top) == 0) {
+                finishOrderStage(mc, "Túi đồ đầy, hãy dọn bớt rồi chạy lại để lấy tiếp");
+                return;
+            }
+            int total = invTotal(h, top);
+            if (lastTotal >= 0) {
+                if (total <= lastTotal) strikes++; else strikes = 0;
+            }
+            lastTotal = total;
+            if (strikes >= 3) {
+                finishOrderStage(mc, "Không nhặt được đồ vừa vứt, kiểm tra lại túi đồ");
+                return;
+            }
+            if (++claimClicks > 600) {
+                finishOrderStage(mc, "Đã bấm quá nhiều lần, dừng lấy đồ");
+                return;
+            }
+            click(mc, h, dropSlot, 0, SlotActionType.PICKUP);
+            delay = 14;
+            return;
+        }
+
+        // (b) danh sách "Đơn của bạn"
+        if (title.contains("cua ban")) {
+            unknownTicks = 0;
+            for (int i = 0; i < top; i++) {
+                ItemStack s = h.getSlot(i).getStack();
+                if (s.isEmpty() || !nameOf(s).contains("don hang cua")) continue;
+                boolean ok = (s.isOf(Items.ENCHANTED_BOOK) && orderBooks)
+                        || (s.isOf(Items.DIAMOND_BLOCK) && orderBlocks);
+                if (!ok) continue;
+                String fp = s.getItem() + "|" + nameOf(s) + "|" + loreOf(s);
+                if (doneOrders.contains(fp)) continue;
+                doneOrders.add(fp);
+                claimClicks = 0; lastTotal = -1; strikes = 0;
+                click(mc, h, i, 0, SlotActionType.PICKUP);
+                delay = 12;
+                return;
+            }
+            finishOrderStage(mc, null);
+            return;
+        }
+
+        // (c) menu chính: bấm "Đơn hàng của bạn"
+        for (int i = 0; i < top; i++) {
+            ItemStack s = h.getSlot(i).getStack();
+            if (!s.isEmpty() && nameOf(s).contains("don hang cua ban")) {
+                unknownTicks = 0;
+                click(mc, h, i, 0, SlotActionType.PICKUP);
+                delay = 12;
+                return;
+            }
+        }
+
+        // không nhận ra menu (ví dụ đơn đã lấy hết, không có nút gì)
+        if (++unknownTicks > 25) {
+            unknownTicks = 0;
+            nextOrder(mc);
+        }
+    }
+
+    private static void nextOrder(MinecraftClient mc) {
+        if (++reopens > 40) {
+            finishOrderStage(mc, "Mở lại /order quá nhiều lần, dừng");
+            return;
+        }
+        closeScreen(mc);
+        cmdSent = false;
+        claimClicks = 0; lastTotal = -1; strikes = 0;
+        delay = 15;
+    }
+
+    private static void finishOrderStage(MinecraftClient mc, String note) {
+        if (note != null) msg(mc, note);
+        closeScreen(mc);
+        go(mc, afterOrder());
+        delay = 40; // chờ nhặt đồ rơi dưới đất
+    }
+
+    // ---------- giai đoạn 2: chế tạo giáp ----------
+
+    private static List<int[]> pieceList() {
+        List<int[]> l = new ArrayList<>();
+        for (int s = 0; s < sets; s++) {
+            if (pHelmet) l.add(HELMET);
+            if (pChest) l.add(CHEST);
+            if (pLegs) l.add(LEGS);
+            if (pBoots) l.add(BOOTS);
+        }
+        return l;
+    }
+
+    private static void tickCraft(MinecraftClient mc) {
+        ScreenHandler h = mc.player.currentScreenHandler;
+        if (!(h instanceof CraftingScreenHandler)) {
+            if (mc.currentScreen != null) return;
+            planBuilt = false;
+            steps.clear();
+            openNearest(mc, s -> s.isOf(Blocks.CRAFTING_TABLE), "bàn chế tạo");
+            return;
+        }
+        resetOpen();
+        if (!planBuilt) {
+            buildCraftPlan(mc, h);
+            planBuilt = true;
+            delay = 5;
+            return;
+        }
+        if (steps.isEmpty()) {
+            closeScreen(mc);
+            go(mc, afterCraft());
+            delay = 10;
+            return;
+        }
+        Step st = steps.peekFirst();
+        if (st.run(mc, h)) steps.pollFirst();
+        delay = 3;
+    }
+
+    private static void buildCraftPlan(MinecraftClient mc, ScreenHandler h) {
+        steps.clear();
+        clearTries = 0;
+        List<int[]> pieces = pieceList();
+        int need = 0;
+        for (int[] p : pieces) need += p.length;
+        int haveD = count(h, 10, 46, Items.DIAMOND);
+
+        if (haveD < need) {
+            int blocksNeeded = (need - haveD + 8) / 9;
+            int haveB = count(h, 10, 46, Items.DIAMOND_BLOCK);
+            if (haveB < blocksNeeded) {
+                msg(mc, "Thiếu block diamond (cần " + blocksNeeded + ", có " + haveB + "), sẽ chế được ít món hơn");
+                blocksNeeded = haveB;
+            }
+            int remaining = blocksNeeded;
+            for (int i = 10; i < 46 && remaining > 0; i++) {
+                ItemStack st = h.getSlot(i).getStack();
+                if (!st.isOf(Items.DIAMOND_BLOCK)) continue;
+                final int src = i;
+                final int c = st.getCount();
+                final int n = Math.min(remaining, c);
+                remaining -= n;
+                steps.add((m, hh) -> { click(m, hh, src, 0, SlotActionType.PICKUP); return true; });
+                if (n == c) {
+                    steps.add((m, hh) -> { click(m, hh, 1, 0, SlotActionType.PICKUP); return true; });
+                } else {
+                    for (int k = 0; k < n; k++) {
+                        steps.add((m, hh) -> { click(m, hh, 1, 1, SlotActionType.PICKUP); return true; });
+                    }
+                    steps.add((m, hh) -> { click(m, hh, src, 0, SlotActionType.PICKUP); return true; });
+                }
+                steps.add((m, hh) -> { click(m, hh, 0, 0, SlotActionType.QUICK_MOVE); return true; });
+                steps.add(clearGridStep());
+            }
+        }
+
+        for (int[] cells : pieces) {
+            for (int cell : cells) steps.add(placeCellStep(cell));
+            steps.add(returnCursorStep());
+            steps.add(takeResultStep());
+        }
+        steps.add(clearGridStep());
+    }
+
+    private static void failCraft(MinecraftClient mc, String why) {
+        msg(mc, "Chế giáp dừng: " + why);
+        steps.clear();
+        steps.add(returnCursorStep());
+        steps.add(clearGridStep());
+    }
+
+    private static Step placeCellStep(int cell) {
+        return (m, h) -> {
+            ItemStack cur = h.getCursorStack();
+            if (!cur.isOf(Items.DIAMOND)) {
+                if (!cur.isEmpty()) {
+                    int e = findEmpty(h, 10, 46);
+                    if (e == -1) { failCraft(m, "Túi đồ đầy"); return true; }
+                    click(m, h, e, 0, SlotActionType.PICKUP);
+                    return false;
+                }
+                int s = findItem(h, 10, 46, Items.DIAMOND);
+                if (s == -1) { failCraft(m, "Hết diamond"); return true; }
+                click(m, h, s, 0, SlotActionType.PICKUP);
+                return false;
+            }
+            click(m, h, cell, 1, SlotActionType.PICKUP);
+            return true;
+        };
+    }
+
+    private static Step returnCursorStep() {
+        return (m, h) -> {
+            ItemStack cur = h.getCursorStack();
+            if (cur.isEmpty()) return true;
+            int target = -1;
+            for (int i = 10; i < 46; i++) {
+                ItemStack s = h.getSlot(i).getStack();
+                if (!s.isEmpty() && ItemStack.areItemsAndComponentsEqual(s, cur) && s.getCount() < s.getMaxCount()) {
+                    target = i;
+                    break;
+                }
+            }
+            if (target == -1) target = findEmpty(h, 10, 46);
+            if (target == -1) return true;
+            click(m, h, target, 0, SlotActionType.PICKUP);
+            return true;
+        };
+    }
+
+    private static Step takeResultStep() {
+        return (m, h) -> {
+            if (h.getSlot(0).getStack().isEmpty()) {
+                failCraft(m, "Công thức không ra giáp");
+                return true;
+            }
+            click(m, h, 0, 0, SlotActionType.QUICK_MOVE);
+            return true;
+        };
+    }
+
+    private static Step clearGridStep() {
+        return (m, h) -> {
+            for (int g = 1; g <= 9; g++) {
+                if (!h.getSlot(g).getStack().isEmpty()) {
+                    if (++clearTries > 40) return true;
+                    click(m, h, g, 0, SlotActionType.QUICK_MOVE);
+                    return false;
+                }
+            }
+            return true;
+        };
+    }
+
+    // ---------- giai đoạn 3: đe ----------
+
+    private static void tickAnvil(MinecraftClient mc) {
+        ScreenHandler h = mc.player.currentScreenHandler;
+        if (h instanceof AnvilScreenHandler) {
+            resetOpen();
+            if (!anvilStarted) {
+                anvilStarted = true;
+                AutoAnvilMod.setEnabled(true);
+                delay = 5;
+                return;
+            }
+            if (!AutoAnvilMod.enabled) {
+                closeScreen(mc);
+                anvilStarted = false;
+                go(mc, Stage.IDLE);
+            }
+            return;
+        }
+        if (anvilStarted) {
+            AutoAnvilMod.setEnabled(false);
+            anvilStarted = false;
+            go(mc, Stage.IDLE);
+            return;
+        }
+        if (mc.currentScreen != null) return;
+        openNearest(mc, s -> s.isIn(BlockTags.ANVIL), "đe");
+    }
+
+    // ---------- mở block (bàn chế tạo / đe) trong tầm tay ----------
+
+    private static void openNearest(MinecraftClient mc, Predicate<BlockState> pred, String what) {
+        if (openTarget == null) {
+            openTarget = findBlock(mc, pred);
+            if (openTarget == null) {
+                abort(mc, "Không thấy " + what + " trong tầm 4,5 block, hãy đứng gần hơn");
+                return;
+            }
+            lookAt(mc, openTarget);
+            interacted = false;
+            openWait = 0;
+            delay = 4;
+            return;
+        }
+        if (!interacted) {
+            Vec3d hit = Vec3d.ofCenter(openTarget);
+            mc.interactionManager.interactBlock(mc.player, Hand.MAIN_HAND,
+                    new BlockHitResult(hit, Direction.UP, openTarget, false));
+            interacted = true;
+            openWait = 0;
+            delay = 10;
+            return;
+        }
+        if (++openWait > 2) {
+            openTarget = null;
+            interacted = false;
+            delay = 10;
+            if (++openRetries > 5) abort(mc, "Không mở được " + what);
+        }
+    }
+
+    private static BlockPos findBlock(MinecraftClient mc, Predicate<BlockState> pred) {
+        BlockPos base = mc.player.getBlockPos();
+        Vec3d eye = mc.player.getEyePos();
+        double best = 4.5 * 4.5;
+        BlockPos bestPos = null;
+        for (int dx = -5; dx <= 5; dx++) {
+            for (int dy = -5; dy <= 5; dy++) {
+                for (int dz = -5; dz <= 5; dz++) {
+                    BlockPos p = base.add(dx, dy, dz);
+                    if (!pred.test(mc.world.getBlockState(p))) continue;
+                    double d = eye.squaredDistanceTo(p.getX() + 0.5, p.getY() + 0.5, p.getZ() + 0.5);
+                    if (d < best) {
+                        best = d;
+                        bestPos = p.toImmutable();
+                    }
+                }
+            }
+        }
+        return bestPos;
+    }
+
+    private static void lookAt(MinecraftClient mc, BlockPos p) {
+        Vec3d eye = mc.player.getEyePos();
+        double dx = p.getX() + 0.5 - eye.x;
+        double dy = p.getY() + 0.5 - eye.y;
+        double dz = p.getZ() + 0.5 - eye.z;
+        double dh = Math.sqrt(dx * dx + dz * dz);
+        float yaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
+        float pitch = (float) -Math.toDegrees(Math.atan2(dy, dh));
+        mc.player.setYaw(yaw);
+        mc.player.setPitch(pitch);
+    }
+
+    private static void resetOpen() {
+        openTarget = null;
+        interacted = false;
+        openWait = 0;
+        openRetries = 0;
+    }
+
+    // ---------- tiện ích ----------
+
+    private static void click(MinecraftClient mc, ScreenHandler h, int slot, int button, SlotActionType type) {
+        mc.interactionManager.clickSlot(h.syncId, slot, button, type, mc.player);
+    }
+
+    private static void closeScreen(MinecraftClient mc) {
+        if (mc.player != null && mc.currentScreen != null) mc.player.closeHandledScreen();
+    }
+
+    private static void msg(MinecraftClient mc, String t) {
+        if (mc.player != null) mc.player.sendMessage(Text.literal(t), false);
+    }
+
+    private static int top(ScreenHandler h) { return h.slots.size() - 36; }
+
+    private static int invFree(ScreenHandler h, int top) {
+        int n = 0;
+        for (int i = top; i < h.slots.size(); i++) if (h.getSlot(i).getStack().isEmpty()) n++;
+        return n;
+    }
+
+    private static int invTotal(ScreenHandler h, int top) {
+        int n = 0;
+        for (int i = top; i < h.slots.size(); i++) n += h.getSlot(i).getStack().getCount();
+        return n;
+    }
+
+    private static int count(ScreenHandler h, int from, int to, Item item) {
+        int n = 0;
+        for (int i = from; i < to && i < h.slots.size(); i++) {
+            ItemStack s = h.getSlot(i).getStack();
+            if (s.isOf(item)) n += s.getCount();
+        }
+        return n;
+    }
+
+    private static int findItem(ScreenHandler h, int from, int to, Item item) {
+        for (int i = from; i < to && i < h.slots.size(); i++) {
+            if (h.getSlot(i).getStack().isOf(item)) return i;
+        }
+        return -1;
+    }
+
+    private static int findEmpty(ScreenHandler h, int from, int to) {
+        for (int i = from; i < to && i < h.slots.size(); i++) {
+            if (h.getSlot(i).getStack().isEmpty()) return i;
+        }
+        return -1;
+    }
+
+    private static int toInt(String s, int def) {
+        String d = s.replaceAll("[^0-9]", "");
+        if (d.isEmpty()) return def;
+        try { return Integer.parseInt(d); } catch (NumberFormatException e) { return def; }
+    }
+
+    static String norm(String s) {
+        String n = Normalizer.normalize(s, Normalizer.Form.NFD).replaceAll("\\p{M}+", "");
+        return n.replace('đ', 'd').replace('Đ', 'D').toLowerCase(Locale.ROOT);
+    }
+
+    private static String nameOf(ItemStack s) {
+        return norm(s.getName().getString());
+    }
+
+    private static String loreOf(ItemStack s) {
+        LoreComponent l = s.get(DataComponentTypes.LORE);
+        if (l == null) return "";
+        StringBuilder sb = new StringBuilder();
+        for (Text t : l.lines()) sb.append(norm(t.getString())).append('\n');
+        return sb.toString();
+    }
+}
