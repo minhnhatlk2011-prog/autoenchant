@@ -74,13 +74,17 @@ public class AutoAnvilMod implements ClientModInitializer {
     }
 
     private void tick(MinecraftClient mc) {
-        if (mc.player == null) return;
+        if (mc.player == null) 
+            return;
+    AutoPipeline.tick(mc);
+    
 
         while (menuKey.wasPressed()) {
             if (mc.currentScreen == null) mc.setScreen(new AutoAnvilScreen());
         }
 
         while (toggleKey.wasPressed()) {
+            if (AutoPipeline.running()) { AutoPipeline.cancel(mc); continue; }
             setEnabled(!enabled);
             mc.player.sendMessage(Text.literal("AutoAnvil: " + (enabled ? "BẬT" : "TẮT")), true);
         }
