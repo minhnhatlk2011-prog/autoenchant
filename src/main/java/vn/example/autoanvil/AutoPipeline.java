@@ -1,14 +1,20 @@
 package vn.example.autoanvil;
 
+import it.unimi.dsi.fastutil.objects.Object2IntMap;
 import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.component.DataComponentTypes;
 import net.minecraft.component.type.EquippableComponent;
+import net.minecraft.component.type.ItemEnchantmentsComponent;
 import net.minecraft.component.type.LoreComponent;
+import net.minecraft.enchantment.Enchantment;
+import net.minecraft.enchantment.Enchantments;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
 import net.minecraft.item.Items;
+import net.minecraft.registry.RegistryKey;
+import net.minecraft.registry.entry.RegistryEntry;
 import net.minecraft.registry.tag.BlockTags;
 import net.minecraft.screen.AnvilScreenHandler;
 import net.minecraft.screen.CraftingScreenHandler;
@@ -252,7 +258,7 @@ public class AutoPipeline {
                 String key = null;
                 int goal = -1;
                 if (s.isOf(Items.ENCHANTED_BOOK) && orderBooks) {
-                    key = bookKey(nameOf(s) + "\n" + lore);
+                    key = bookKey(s, nameOf(s) + "\n" + lore);
                     if (key != null) {
                         goal = count(h, top, h.slots.size(), Items.ENCHANTED_BOOK) + bookCap(mc);
                     }
@@ -624,11 +630,24 @@ public class AutoPipeline {
         return Math.max(1, pieces);
     }
 
-    private static String bookKey(String text) {
+    private static String bookKey(ItemStack stack, String text) {
+        ItemEnchantmentsComponent c = stack.get(DataComponentTypes.STORED_ENCHANTMENTS);
+        if (c != null) {
+            if (AutoAnvilMod.useBlast && levelIn(c, Enchantments.BLAST_PROTECTION) >= 4) return "blast";
+            if (AutoAnvilMod.useUnbreaking && levelIn(c, Enchantments.UNBREAKING) >= 3) return "unbreaking";
+            if (AutoAnvilMod.useMending && levelIn(c, Enchantments.MENDING) >= 1) return "mending";
+        }
         if (AutoAnvilMod.useBlast && text.contains("blast protection iv")) return "blast";
         if (AutoAnvilMod.useUnbreaking && text.contains("unbreaking iii")) return "unbreaking";
         if (AutoAnvilMod.useMending && text.contains("mending")) return "mending";
         return null;
+    }
+
+    private static int levelIn(ItemEnchantmentsComponent c, RegistryKey<Enchantment> key) {
+        for (Object2IntMap.Entry<RegistryEntry<Enchantment>> e : c.getEnchantmentEntries()) {
+            if (e.getKey().matchesKey(key)) return e.getIntValue();
+        }
+        return 0;
     }
 
     private static void dumpOrders(MinecraftClient mc, ScreenHandler h, int top) {
@@ -639,7 +658,7 @@ public class AutoPipeline {
             if (st.isEmpty() || !nameOf(st).contains("don hang cua")) continue;
             String lo = loreOf(st).replace('\n', ' ');
             if (lo.length() > 70) lo = lo.substring(0, 70);
-            String k = st.isOf(Items.ENCHANTED_BOOK) ? bookKey(nameOf(st) + "\n" + loreOf(st))
+            String k = st.isOf(Items.ENCHANTED_BOOK) ? bookKey(st, nameOf(st) + "\n" + loreOf(st))
                     : (st.isOf(Items.DIAMOND_BLOCK) ? "block" : "-");
             sb.append(i).append("[").append(st.getItem()).append("->").append(k).append("] ").append(lo).append(" ; ");
             shown++;
