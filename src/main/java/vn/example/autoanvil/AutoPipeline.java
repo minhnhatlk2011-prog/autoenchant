@@ -4,6 +4,7 @@ import net.minecraft.block.BlockState;
 import net.minecraft.block.Blocks;
 import net.minecraft.client.MinecraftClient;
 import net.minecraft.component.DataComponentTypes;
+import net.minecraft.component.type.EquippableComponent;
 import net.minecraft.component.type.LoreComponent;
 import net.minecraft.item.Item;
 import net.minecraft.item.ItemStack;
@@ -69,6 +70,11 @@ public class AutoPipeline {
     private static int lastTotal = -1;
     private static int strikes = 0;
     private static final Set<String> doneOrders = new HashSet<>();
+    private static Item curItem = null;
+    private static int curGoal = 0;
+    private static int claimedOrders = 0;
+    private static final Set<String> typeDone = new HashSet<>();
+    private static String curKey = null;
 
     private static boolean planBuilt = false;
     private static int clearTries = 0;
@@ -94,6 +100,8 @@ public class AutoPipeline {
         resetOpen();
         cmdSent = false; waitTicks = 0; unknownTicks = 0; reopens = 0;
         claimClicks = 0; lastTotal = -1; strikes = 0;
+        curItem = null; curGoal = 0; claimedOrders = 0;
+        typeDone.clear(); curKey = null;
         planBuilt = false; clearTries = 0; anvilStarted = false;
         delay = 0;
         msg(mc, "Auto: bắt đầu (bấm K để dừng)");
@@ -185,6 +193,10 @@ public class AutoPipeline {
                 nextOrder(mc);
                 return;
             }
+            if (curItem != null && count(h, top, h.slots.size(), curItem) >= curGoal) {
+                nextOrder(mc);
+                return;
+            }
             if (invFree(h, top) == 0) {
                 finishOrderStage(mc, "Túi đồ đầy, hãy dọn bớt rồi chạy lại để lấy tiếp");
                 return;
@@ -202,6 +214,7 @@ public class AutoPipeline {
                 finishOrderStage(mc, "Đã bấm quá nhiều lần, dừng lấy đồ");
                 return;
             }
+            if (curKey != null && typeDone.add(curKey)) msg(mc, "Đang lấy: " + curKey);
             click(mc, h, dropSlot, 0, SlotActionType.PICKUP);
             delay = 14;
             return;
@@ -213,17 +226,34 @@ public class AutoPipeline {
             for (int i = 0; i < top; i++) {
                 ItemStack s = h.getSlot(i).getStack();
                 if (s.isEmpty() || !nameOf(s).contains("don hang cua")) continue;
-                boolean ok = (s.isOf(Items.ENCHANTED_BOOK) && orderBooks)
-                        || (s.isOf(Items.DIAMOND_BLOCK) && orderBlocks);
-                if (!ok) continue;
-                String fp = s.getItem() + "|" + nameOf(s) + "|" + loreOf(s);
+                String lore = loreOf(s);
+                String key = null;
+                int goal = -1;
+                if (s.isOf(Items.ENCHANTED_BOOK) && orderBooks) {
+                    key = bookKey(nameOf(s) + "\n" + lore);
+                    if (key != null) {
+                        goal = count(h, top, h.slots.size(), Items.ENCHANTED_BOOK) + bookCap(mc);
+                    }
+                } else if (s.isOf(Items.DIAMOND_BLOCK) && orderBlocks) {
+                    key = "block";
+                    int need = blocksStillNeeded(h, top);
+                    if (need > 0) goal = count(h, top, h.slots.size(), Items.DIAMOND_BLOCK) + need;
+                }
+                if (goal < 0 || key == null) continue;
+                if (typeDone.contains(key)) continue;
+                String fp = i + "|" + key;
                 if (doneOrders.contains(fp)) continue;
                 doneOrders.add(fp);
+                curKey = key;
+                curItem = s.getItem();
+                curGoal = goal;
+                claimedOrders++;
                 claimClicks = 0; lastTotal = -1; strikes = 0;
                 click(mc, h, i, 0, SlotActionType.PICKUP);
                 delay = 12;
                 return;
             }
+            if (claimedOrders == 0 && reopens <= 2) dumpOrders(mc, h, top);
             finishOrderStage(mc, null);
             return;
         }
@@ -240,7 +270,7 @@ public class AutoPipeline {
         }
 
         // không nhận ra menu (ví dụ đơn đã lấy hết, không có nút gì)
-               if (++unknownTicks > 25) {
+        if (++unknownTicks > 25) {
             unknownTicks = 0;
             if (reopens <= 2) {
                 StringBuilder sb = new StringBuilder("[Debug] Tiêu đề: " + title + " | Ô: ");
@@ -269,6 +299,9 @@ public class AutoPipeline {
     }
 
     private static void finishOrderStage(MinecraftClient mc, String note) {
+        if (note == null && claimedOrders == 0) {
+            note = "Không có đơn nào cần lấy (đã đủ đồ, hoặc không có đơn Blast Protection IV, Unbreaking III, Mending, block diamond)";
+        }
         if (note != null) msg(mc, note);
         closeScreen(mc);
         go(mc, afterOrder());
@@ -531,6 +564,56 @@ public class AutoPipeline {
         openRetries = 0;
     }
 
+
+    // ---------- tính số lượng cần lấy ----------
+
+    private static int totalDiamondsNeeded() {
+        int need = 0;
+        for (int[] p : pieceList()) need += p.length;
+        return need;
+    }
+
+    private static int blocksStillNeeded(ScreenHandler h, int top) {
+        if (!useCraft) return 0;
+        int need = totalDiamondsNeeded();
+        int haveD = count(h, top, h.slots.size(), Items.DIAMOND);
+        int haveB = count(h, top, h.slots.size(), Items.DIAMOND_BLOCK);
+        int left = need - haveD - haveB * 9;
+        return left <= 0 ? 0 : (left + 8) / 9;
+    }
+
+    private static int bookCap(MinecraftClient mc) {
+        int pieces = useCraft ? pieceList().size() : 0;
+        for (int i = 0; i < 36; i++) {
+            ItemStack st = mc.player.getInventory().getStack(i);
+            if (st.isEmpty() || st.isOf(Items.ELYTRA)) continue;
+            EquippableComponent eq = st.get(DataComponentTypes.EQUIPPABLE);
+            if (eq != null && eq.slot().isArmorSlot()) pieces++;
+        }
+        return Math.max(1, pieces);
+    }
+
+    private static String bookKey(String text) {
+        if (AutoAnvilMod.useBlast && text.contains("blast protection iv")) return "blast";
+        if (AutoAnvilMod.useUnbreaking && text.contains("unbreaking iii")) return "unbreaking";
+        if (AutoAnvilMod.useMending && text.contains("mending")) return "mending";
+        return null;
+    }
+
+    private static void dumpOrders(MinecraftClient mc, ScreenHandler h, int top) {
+        StringBuilder sb = new StringBuilder("[Debug] Đơn: ");
+        int shown = 0;
+        for (int i = 0; i < top && shown < 10; i++) {
+            ItemStack st = h.getSlot(i).getStack();
+            if (st.isEmpty() || !nameOf(st).contains("don hang cua")) continue;
+            String lo = loreOf(st).replace('\n', ' ');
+            if (lo.length() > 70) lo = lo.substring(0, 70);
+            sb.append(i).append("[").append(st.getItem()).append("] ").append(lo).append(" ; ");
+            shown++;
+        }
+        msg(mc, sb.toString());
+    }
+
     // ---------- tiện ích ----------
 
     private static void click(MinecraftClient mc, ScreenHandler h, int slot, int button, SlotActionType type) {
@@ -588,10 +671,7 @@ public class AutoPipeline {
         try { return Integer.parseInt(d); } catch (NumberFormatException e) { return def; }
     }
 
-    
-      
-       
-        private static final String SMALL_FROM = "\u1D00\u0299\u1D04\u1D05\u1D07\uA730\u0262\u029C\u026A\u1D0A\u1D0B\u029F\u1D0D\u0274\u1D0F\u1D18\u0280\uA731\u1D1B\u1D1C\u1D20\u1D21\u028F\u1D22";
+    private static final String SMALL_FROM = "\u1D00\u0299\u1D04\u1D05\u1D07\uA730\u0262\u029C\u026A\u1D0A\u1D0B\u029F\u1D0D\u0274\u1D0F\u1D18\u0280\uA731\u1D1B\u1D1C\u1D20\u1D21\u028F\u1D22";
     private static final String SMALL_TO = "abcdefghijklmnoprstuvwyz";
 
     static String norm(String s) {
