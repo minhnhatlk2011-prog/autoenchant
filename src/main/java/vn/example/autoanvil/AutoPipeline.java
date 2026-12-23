@@ -240,8 +240,19 @@ public class AutoPipeline {
         }
 
         // không nhận ra menu (ví dụ đơn đã lấy hết, không có nút gì)
-        if (++unknownTicks > 25) {
+               if (++unknownTicks > 25) {
             unknownTicks = 0;
+            if (reopens <= 2) {
+                StringBuilder sb = new StringBuilder("[Debug] Tiêu đề: " + title + " | Ô: ");
+                int shown = 0;
+                for (int i = 0; i < top && shown < 12; i++) {
+                    ItemStack s = h.getSlot(i).getStack();
+                    if (s.isEmpty()) continue;
+                    sb.append(i).append("=").append(s.getName().getString()).append("; ");
+                    shown++;
+                }
+                msg(mc, sb.toString());
+            }
             nextOrder(mc);
         }
     }
@@ -577,8 +588,19 @@ public class AutoPipeline {
         try { return Integer.parseInt(d); } catch (NumberFormatException e) { return def; }
     }
 
+    
+      
+       
+        private static final String SMALL_FROM = "\u1D00\u0299\u1D04\u1D05\u1D07\uA730\u0262\u029C\u026A\u1D0A\u1D0B\u029F\u1D0D\u0274\u1D0F\u1D18\u0280\uA731\u1D1B\u1D1C\u1D20\u1D21\u028F\u1D22";
+    private static final String SMALL_TO = "abcdefghijklmnoprstuvwyz";
+
     static String norm(String s) {
-        String n = Normalizer.normalize(s, Normalizer.Form.NFD).replaceAll("\\p{M}+", "");
+        StringBuilder sb = new StringBuilder(s.length());
+        for (char ch : s.toCharArray()) {
+            int idx = SMALL_FROM.indexOf(ch);
+            sb.append(idx >= 0 ? SMALL_TO.charAt(idx) : ch);
+        }
+        String n = Normalizer.normalize(sb.toString(), Normalizer.Form.NFKD).replaceAll("\\p{M}+", "");
         return n.replace('đ', 'd').replace('Đ', 'D').toLowerCase(Locale.ROOT);
     }
 
