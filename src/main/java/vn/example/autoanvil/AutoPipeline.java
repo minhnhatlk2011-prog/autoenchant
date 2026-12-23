@@ -75,6 +75,9 @@ public class AutoPipeline {
     private static int claimedOrders = 0;
     private static final Set<String> typeDone = new HashSet<>();
     private static String curKey = null;
+    private static int stageTicks = 0;
+    private static int strayTicks = 0;
+    private static boolean dumped = false;
 
     private static boolean planBuilt = false;
     private static int clearTries = 0;
@@ -102,6 +105,7 @@ public class AutoPipeline {
         claimClicks = 0; lastTotal = -1; strikes = 0;
         curItem = null; curGoal = 0; claimedOrders = 0;
         typeDone.clear(); curKey = null;
+        stageTicks = 0; strayTicks = 0; dumped = false;
         planBuilt = false; clearTries = 0; anvilStarted = false;
         delay = 0;
         msg(mc, "Auto: bắt đầu (bấm K để dừng)");
@@ -131,6 +135,8 @@ public class AutoPipeline {
         stage = s;
         resetOpen();
         planBuilt = false;
+        stageTicks = 0;
+        strayTicks = 0;
         if (s == Stage.IDLE) msg(mc, "Auto: hoàn tất");
     }
 
@@ -147,6 +153,22 @@ public class AutoPipeline {
 
     static void tick(MinecraftClient mc) {
         if (stage == Stage.IDLE || mc.player == null) return;
+        stageTicks++;
+        if (stage == Stage.ORDER && stageTicks > 6000) {
+            finishOrderStage(mc, "Lấy đồ quá lâu, chuyển sang bước tiếp");
+            return;
+        }
+        if (stage == Stage.CRAFT && stageTicks > 1800) {
+            msg(mc, "Chế giáp quá lâu, thoát giao diện");
+            steps.clear();
+            closeScreen(mc);
+            go(mc, afterCraft());
+            return;
+        }
+        if (stage == Stage.ANVIL && stageTicks > 3600) {
+            abort(mc, "Ghép đe quá lâu");
+            return;
+        }
         if (delay > 0) { delay--; return; }
         if (stage == Stage.ORDER) tickOrder(mc);
         else if (stage == Stage.CRAFT) tickCraft(mc);
@@ -253,7 +275,7 @@ public class AutoPipeline {
                 delay = 12;
                 return;
             }
-            if (claimedOrders == 0 && reopens <= 2) dumpOrders(mc, h, top);
+            if (!dumped) { dumped = true; dumpOrders(mc, h, top); }
             finishOrderStage(mc, null);
             return;
         }
@@ -324,7 +346,11 @@ public class AutoPipeline {
     private static void tickCraft(MinecraftClient mc) {
         ScreenHandler h = mc.player.currentScreenHandler;
         if (!(h instanceof CraftingScreenHandler)) {
-            if (mc.currentScreen != null) return;
+            if (mc.currentScreen != null) {
+                if (++strayTicks > 20) { strayTicks = 0; closeScreen(mc); }
+                return;
+            }
+            strayTicks = 0;
             planBuilt = false;
             steps.clear();
             openNearest(mc, s -> s.isOf(Blocks.CRAFTING_TABLE), "bàn chế tạo");
@@ -338,6 +364,7 @@ public class AutoPipeline {
             return;
         }
         if (steps.isEmpty()) {
+            msg(mc, "Chế giáp xong, thoát bàn chế tạo");
             closeScreen(mc);
             go(mc, afterCraft());
             delay = 10;
@@ -488,7 +515,11 @@ public class AutoPipeline {
             go(mc, Stage.IDLE);
             return;
         }
-        if (mc.currentScreen != null) return;
+        if (mc.currentScreen != null) {
+            if (++strayTicks > 20) { strayTicks = 0; closeScreen(mc); }
+            return;
+        }
+        strayTicks = 0;
         openNearest(mc, s -> s.isIn(BlockTags.ANVIL), "đe");
     }
 
@@ -608,7 +639,9 @@ public class AutoPipeline {
             if (st.isEmpty() || !nameOf(st).contains("don hang cua")) continue;
             String lo = loreOf(st).replace('\n', ' ');
             if (lo.length() > 70) lo = lo.substring(0, 70);
-            sb.append(i).append("[").append(st.getItem()).append("] ").append(lo).append(" ; ");
+            String k = st.isOf(Items.ENCHANTED_BOOK) ? bookKey(nameOf(st) + "\n" + loreOf(st))
+                    : (st.isOf(Items.DIAMOND_BLOCK) ? "block" : "-");
+            sb.append(i).append("[").append(st.getItem()).append("->").append(k).append("] ").append(lo).append(" ; ");
             shown++;
         }
         msg(mc, sb.toString());
@@ -621,7 +654,9 @@ public class AutoPipeline {
     }
 
     private static void closeScreen(MinecraftClient mc) {
-        if (mc.player != null && mc.currentScreen != null) mc.player.closeHandledScreen();
+        if (mc.player == null) return;
+        if (mc.currentScreen != null) mc.player.closeHandledScreen();
+        if (mc.currentScreen != null) mc.setScreen(null);
     }
 
     private static void msg(MinecraftClient mc, String t) {
