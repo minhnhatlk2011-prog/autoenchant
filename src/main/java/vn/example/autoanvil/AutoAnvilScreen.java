@@ -48,6 +48,8 @@ public class AutoAnvilScreen extends Screen {
         toggle(lx, y, w, h, "Tự mở đe và ghép", () -> AutoPipeline.useAnvil, v -> AutoPipeline.useAnvil = v);
         y += gap;
         int yBottom = y;
+                toggle(lx, y, w, h, "Tự mua và ném exp", () -> AutoPipeline.useXp, v -> AutoPipeline.useXp = v);
+        y += gap;
 
         // cột phải: chỉnh tay
         int ry = y0;
