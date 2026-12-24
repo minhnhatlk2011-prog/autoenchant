@@ -159,6 +159,7 @@ public class AutoPipeline {
 
     static void tick(MinecraftClient mc) {
         if (stage == Stage.IDLE || mc.player == null) return;
+                if (stage == Stage.ORDER) mc.player.setPitch(90.0f);
         stageTicks++;
         if (stage == Stage.ORDER && stageTicks > 6000) {
             finishOrderStage(mc, "Lấy đồ quá lâu, chuyển sang bước tiếp");
