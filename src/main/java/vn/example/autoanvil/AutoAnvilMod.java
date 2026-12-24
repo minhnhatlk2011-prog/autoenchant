@@ -116,6 +116,7 @@ public class AutoAnvilMod implements ClientModInitializer {
             if (p.experienceLevel < cost && !p.isCreative()) {
                 click(mc, syncId, 0);
                 click(mc, syncId, 1);
+                                if (AutoPipeline.xpWanted(mc, cost)) return;
                 stop(mc, "Không đủ XP (cần " + cost + " level)");
                 return;
             }
