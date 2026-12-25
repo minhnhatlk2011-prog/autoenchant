@@ -58,7 +58,7 @@ public class AutoAnvilScreen extends Screen {
             y += gap;
             toggle(x, y, w, h, "Tự mua và ném exp", () -> AutoPipeline.useXp, v -> AutoPipeline.useXp = v);
             y += gap;
-            toggle(x, y, w, h, "AutoAnvil (đe đang mở)", () -> AutoAnvilMod.enabled, AutoAnvilMod::setEnabled);
+                        toggle(x, y, w, h, "Mua exp 1 lần cho cả bộ", () -> AutoPipeline.bulkXp, v -> AutoPipeline.bulkXp = v);
             y += gap;
             toggle(x, y, w, h, "Lấy sách từ rương", () -> AutoAnvilMod.takeFromChest, v -> AutoAnvilMod.takeFromChest = v);
             y += gap + 6;
