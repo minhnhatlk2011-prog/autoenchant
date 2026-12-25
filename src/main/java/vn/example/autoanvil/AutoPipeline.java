@@ -42,7 +42,7 @@ import java.util.regex.Pattern;
 
 public class AutoPipeline {
 
-    enum Stage { IDLE, ORDER, CRAFT, ANVIL }
+    enum Stage { IDLE, ORDER, CRAFT, ANVIL, XP }
 
     interface Step { boolean run(MinecraftClient mc, ScreenHandler h); }
 
@@ -57,6 +57,7 @@ public class AutoPipeline {
     static boolean pBoots = true;
     static int sets = 1;
     static boolean useAnvil = true;
+    static boolean useXp = true;
 
     // ---- trạng thái ----
     private static Stage stage = Stage.IDLE;
@@ -78,6 +79,8 @@ public class AutoPipeline {
     private static final Set<String> doneOrders = new HashSet<>();
     private static Item curItem = null;
     private static int curGoal = 0;
+    private static int curBase = 0;
+    private static int curDropped = 0;
     private static int claimedOrders = 0;
     private static final Set<String> typeDone = new HashSet<>();
     private static String curKey = null;
@@ -88,6 +91,21 @@ public class AutoPipeline {
     private static boolean planBuilt = false;
     private static int clearTries = 0;
     private static boolean anvilStarted = false;
+
+    private static int xpCost = 0;
+    private static int xpTarget = 0;
+    private static int xpRound = 0;
+    private static int xpRounds = 0;
+    private static int xpPhase = 0;
+    private static boolean shopCmd = false;
+    private static boolean confirmed = false;
+    private static int buyTarget = 0;
+    private static int buyQtyEst = -1;
+    private static int buyClicks = 0;
+    private static int buyWait = 0;
+    private static int offSlot = -1;
+    private static int throwLeft = 0;
+    private static final Pattern ADD = Pattern.compile("them\\s*(\\d+)");
 
     private static final Pattern DROP = Pattern.compile("vut\\s*(\\d+)\\s*stack");
     private static final Pattern UNCLAIMED = Pattern.compile("chua lay\\s*:?\\s*([0-9.,]+)");
@@ -109,10 +127,12 @@ public class AutoPipeline {
         resetOpen();
         cmdSent = false; waitTicks = 0; unknownTicks = 0; reopens = 0;
         claimClicks = 0; lastTotal = -1; strikes = 0;
-        curItem = null; curGoal = 0; claimedOrders = 0;
+        curItem = null; curGoal = 0; curBase = 0; curDropped = 0; claimedOrders = 0;
         typeDone.clear(); curKey = null;
         stageTicks = 0; strayTicks = 0; dumped = false;
         planBuilt = false; clearTries = 0; anvilStarted = false;
+        xpCost = 0; xpTarget = 0; xpRound = 0; xpRounds = 0; xpPhase = 0;
+        shopCmd = false; confirmed = false; offSlot = -1;
         delay = 0;
         msg(mc, "Auto: bắt đầu (bấm K để dừng)");
         if (useOrder && (orderBooks || orderBlocks)) stage = Stage.ORDER;
@@ -124,6 +144,7 @@ public class AutoPipeline {
         steps.clear();
         AutoAnvilMod.setEnabled(false);
         if (mc.player != null) {
+            restoreOffhand(mc);
             closeScreen(mc);
             msg(mc, "Auto: đã dừng");
         }
@@ -133,6 +154,7 @@ public class AutoPipeline {
         stage = Stage.IDLE;
         steps.clear();
         AutoAnvilMod.setEnabled(false);
+        restoreOffhand(mc);
         closeScreen(mc);
         msg(mc, "Auto dừng: " + why);
     }
@@ -159,8 +181,8 @@ public class AutoPipeline {
 
     static void tick(MinecraftClient mc) {
         if (stage == Stage.IDLE || mc.player == null) return;
-                if (stage == Stage.ORDER) mc.player.setPitch(90.0f);
         stageTicks++;
+        if (stage == Stage.ORDER || (stage == Stage.XP && xpPhase == 2)) mc.player.setPitch(90.0f);
         if (stage == Stage.ORDER && stageTicks > 6000) {
             finishOrderStage(mc, "Lấy đồ quá lâu, chuyển sang bước tiếp");
             return;
@@ -176,10 +198,15 @@ public class AutoPipeline {
             abort(mc, "Ghép đe quá lâu");
             return;
         }
+        if (stage == Stage.XP && stageTicks > 4000) {
+            abort(mc, "Mua và ném exp quá lâu");
+            return;
+        }
         if (delay > 0) { delay--; return; }
         if (stage == Stage.ORDER) tickOrder(mc);
         else if (stage == Stage.CRAFT) tickCraft(mc);
         else if (stage == Stage.ANVIL) tickAnvil(mc);
+        else if (stage == Stage.XP) tickXp(mc);
     }
 
     // ---------- giai đoạn 1: /order ----------
@@ -222,7 +249,8 @@ public class AutoPipeline {
                 nextOrder(mc);
                 return;
             }
-            if (curItem != null && count(h, top, h.slots.size(), curItem) >= curGoal) {
+            if (curItem != null && (count(h, top, h.slots.size(), curItem) >= curGoal
+                    || curBase + curDropped >= curGoal)) {
                 nextOrder(mc);
                 return;
             }
@@ -235,7 +263,7 @@ public class AutoPipeline {
                 if (total <= lastTotal) strikes++; else strikes = 0;
             }
             lastTotal = total;
-            if (strikes >= 3) {
+            if (strikes >= 10) {
                 finishOrderStage(mc, "Không nhặt được đồ vừa vứt, kiểm tra lại túi đồ");
                 return;
             }
@@ -244,8 +272,9 @@ public class AutoPipeline {
                 return;
             }
             if (curKey != null && typeDone.add(curKey)) msg(mc, "Đang lấy: " + curKey);
+            curDropped += curItem != null ? Math.max(1, curItem.getDefaultStack().getMaxCount()) : 1;
             click(mc, h, dropSlot, 0, SlotActionType.PICKUP);
-            delay = 14;
+            delay = 20;
             return;
         }
 
@@ -261,7 +290,8 @@ public class AutoPipeline {
                 if (s.isOf(Items.ENCHANTED_BOOK) && orderBooks) {
                     key = bookKey(s, nameOf(s) + "\n" + lore);
                     if (key != null) {
-                        goal = count(h, top, h.slots.size(), Items.ENCHANTED_BOOK) + bookCap(mc);
+                        int needB = booksNeeded(mc, key);
+                        if (needB > 0) goal = count(h, top, h.slots.size(), Items.ENCHANTED_BOOK) + needB;
                     }
                 } else if (s.isOf(Items.DIAMOND_BLOCK) && orderBlocks) {
                     key = "block";
@@ -276,6 +306,8 @@ public class AutoPipeline {
                 curKey = key;
                 curItem = s.getItem();
                 curGoal = goal;
+                curBase = count(h, top, h.slots.size(), s.getItem());
+                curDropped = 0;
                 claimedOrders++;
                 claimClicks = 0; lastTotal = -1; strikes = 0;
                 click(mc, h, i, 0, SlotActionType.PICKUP);
@@ -324,7 +356,7 @@ public class AutoPipeline {
         closeScreen(mc);
         cmdSent = false;
         claimClicks = 0; lastTotal = -1; strikes = 0;
-        delay = 15;
+        delay = 40;
     }
 
     private static void finishOrderStage(MinecraftClient mc, String note) {
@@ -334,7 +366,7 @@ public class AutoPipeline {
         if (note != null) msg(mc, note);
         closeScreen(mc);
         go(mc, afterOrder());
-        delay = 40; // chờ nhặt đồ rơi dưới đất
+        delay = 80; // chờ nhặt đồ rơi dưới đất
     }
 
     // ---------- giai đoạn 2: chế tạo giáp ----------
@@ -602,6 +634,245 @@ public class AutoPipeline {
         openRetries = 0;
     }
 
+    // ---------- sách cần lấy (chỉ giáp còn thiếu enchant đó, trừ số sách đã có) ----------
+
+    private static boolean hasEnch(ItemEnchantmentsComponent c, String key) {
+        if (c == null) return false;
+        if (key.equals("blast")) return levelIn(c, Enchantments.BLAST_PROTECTION) >= 4;
+        if (key.equals("unbreaking")) return levelIn(c, Enchantments.UNBREAKING) >= 3;
+        return levelIn(c, Enchantments.MENDING) >= 1;
+    }
+
+    private static int booksNeeded(MinecraftClient mc, String key) {
+        int need = useCraft ? pieceList().size() : 0;
+        int have = 0;
+        for (int i = 0; i < 36; i++) {
+            ItemStack st = mc.player.getInventory().getStack(i);
+            if (st.isEmpty()) continue;
+            if (st.isOf(Items.ENCHANTED_BOOK)) {
+                if (hasEnch(st.get(DataComponentTypes.STORED_ENCHANTMENTS), key)) have += st.getCount();
+                continue;
+            }
+            if (st.isOf(Items.ELYTRA)) continue;
+            EquippableComponent eq = st.get(DataComponentTypes.EQUIPPABLE);
+            if (eq != null && eq.slot().isArmorSlot() && !hasEnch(st.get(DataComponentTypes.ENCHANTMENTS), key)) need++;
+        }
+        return Math.max(0, need - have);
+    }
+
+    // ---------- giai đoạn XP: mua chai exp ở /shop rồi ném ----------
+
+    static boolean xpWanted(MinecraftClient mc, int cost) {
+        if (!useXp || stage != Stage.ANVIL) return false;
+        if (++xpRounds > 6) return false;
+        AutoAnvilMod.setEnabled(false);
+        anvilStarted = false;
+        xpCost = cost;
+        xpTarget = Math.min(45, cost + 15);
+        xpRound = 0;
+        xpPhase = 0;
+        shopCmd = false;
+        confirmed = false;
+        msg(mc, "Thiếu XP (cần " + cost + " level), tự mua và ném exp");
+        go(mc, Stage.XP);
+        delay = 10;
+        return true;
+    }
+
+    private static int xpForLevel(int l) {
+        if (l <= 16) return l * l + 6 * l;
+        if (l <= 31) return (int) (2.5 * l * l - 40.5 * l + 360);
+        return (int) (4.5 * l * l - 162.5 * l + 2220);
+    }
+
+    private static int xpToNext(int l) {
+        if (l <= 15) return 2 * l + 7;
+        if (l <= 30) return 5 * l - 38;
+        return 9 * l - 158;
+    }
+
+    private static int xpPointsNeeded(MinecraftClient mc, int targetLevel) {
+        int lvl = mc.player.experienceLevel;
+        int now = xpForLevel(lvl) + (int) (mc.player.experienceProgress * xpToNext(lvl));
+        return xpForLevel(targetLevel) - now;
+    }
+
+    private static int invCount(MinecraftClient mc, Item item) {
+        int n = 0;
+        for (int i = 0; i < 36; i++) {
+            ItemStack st = mc.player.getInventory().getStack(i);
+            if (st.isOf(item)) n += st.getCount();
+        }
+        return n;
+    }
+
+    private static int invIndexOf(MinecraftClient mc, Item item) {
+        for (int i = 0; i < 36; i++) {
+            if (mc.player.getInventory().getStack(i).isOf(item)) return i;
+        }
+        return -1;
+    }
+
+    private static void restoreOffhand(MinecraftClient mc) {
+        if (offSlot != -1 && mc.player != null && mc.interactionManager != null) {
+            mc.interactionManager.clickSlot(0, offSlot, 40, SlotActionType.SWAP, mc.player);
+        }
+        offSlot = -1;
+    }
+
+    private static void backToAnvil(MinecraftClient mc) {
+        restoreOffhand(mc);
+        msg(mc, "Đủ XP (level " + mc.player.experienceLevel + "), quay lại đe");
+        anvilStarted = false;
+        go(mc, Stage.ANVIL);
+        delay = 10;
+    }
+
+    private static void tickXp(MinecraftClient mc) {
+        if (xpPhase == 0) { decideXp(mc); return; }
+        if (xpPhase == 1) { tickBuy(mc); return; }
+        if (xpPhase == 2) { tickThrow(mc); return; }
+        // xpPhase == 3: đã ném xong, chờ orb bay vào người
+        if (mc.player.experienceLevel >= xpCost) backToAnvil(mc);
+        else xpPhase = 0;
+    }
+
+    private static void decideXp(MinecraftClient mc) {
+        if (mc.currentScreen != null) { closeScreen(mc); delay = 5; return; }
+        int need = xpPointsNeeded(mc, xpTarget);
+        if (need <= 0) { backToAnvil(mc); return; }
+        int bottlesNeed = (int) Math.ceil(need / 7.0 * 1.15);
+        int toBuy = bottlesNeed - invCount(mc, Items.EXPERIENCE_BOTTLE);
+        if (toBuy > 0) {
+            if (++xpRound > 5) { abort(mc, "Mua exp nhiều lần vẫn thiếu"); return; }
+            buyTarget = Math.min(64, toBuy);
+            buyQtyEst = -1;
+            buyClicks = 0;
+            buyWait = 0;
+            shopCmd = false;
+            confirmed = false;
+            waitTicks = 0;
+            xpPhase = 1;
+        } else {
+            throwLeft = Math.max(1, (int) Math.ceil(need / 7.0 * 1.1));
+            xpPhase = 2;
+        }
+    }
+
+    private static void tickBuy(MinecraftClient mc) {
+        ScreenHandler h = mc.player.currentScreenHandler;
+        if (!(h instanceof GenericContainerScreenHandler)) {
+            if (mc.currentScreen != null) return;
+            if (confirmed) { xpPhase = 0; delay = 20; return; }
+            if (!shopCmd) {
+                mc.player.networkHandler.sendChatCommand("shop");
+                shopCmd = true;
+                waitTicks = 0;
+                delay = 15;
+                return;
+            }
+            if (++waitTicks > 100) abort(mc, "Không mở được menu /shop");
+            return;
+        }
+        waitTicks = 0;
+        if (confirmed) { closeScreen(mc); xpPhase = 0; delay = 20; return; }
+        int top = top(h);
+        String title = mc.currentScreen == null ? "" : norm(mc.currentScreen.getTitle().getString());
+
+        if (title.startsWith("mua")) { buyMenu(mc, h, top); return; }
+
+        String want = title.contains("gear") ? "chai kinh nghiem" : "gear";
+        for (int i = 0; i < top; i++) {
+            ItemStack st = h.getSlot(i).getStack();
+            if (!st.isEmpty() && nameOf(st).contains(want)) {
+                buyWait = 0;
+                click(mc, h, i, 0, SlotActionType.PICKUP);
+                delay = 12;
+                return;
+            }
+        }
+        if (++buyWait > 25) {
+            dumpSlots(mc, h, top, "Shop (" + title + ")");
+            abort(mc, "Không tìm thấy nút trong /shop");
+        }
+    }
+
+    private static void buyMenu(MinecraftClient mc, ScreenHandler h, int top) {
+        int q = 0;
+        for (int i = 0; i < top; i++) {
+            ItemStack st = h.getSlot(i).getStack();
+            if (st.isOf(Items.EXPERIENCE_BOTTLE)) { q = st.getCount(); break; }
+        }
+        if (buyQtyEst < 0) buyQtyEst = q;
+        int remaining = buyTarget - buyQtyEst;
+
+        int bestAdd = -1;
+        int bestK = -1;
+        int confirm = -1;
+        for (int i = 0; i < top; i++) {
+            ItemStack st = h.getSlot(i).getStack();
+            if (st.isEmpty()) continue;
+            String n = nameOf(st);
+            if (n.contains("xac nhan")) confirm = i;
+            Matcher m = ADD.matcher(n);
+            if (m.find()) {
+                int k = toInt(m.group(1), 0);
+                if (k <= 0) continue;
+                if (k <= remaining && k > bestK) { bestK = k; bestAdd = i; }
+            }
+        }
+        if (remaining > 0 && bestAdd != -1 && ++buyClicks <= 60) {
+            click(mc, h, bestAdd, 0, SlotActionType.PICKUP);
+            buyQtyEst += bestK;
+            delay = 6;
+            return;
+        }
+        if (confirm != -1) {
+            click(mc, h, confirm, 0, SlotActionType.PICKUP);
+            confirmed = true;
+            msg(mc, "Đã mua khoảng " + buyQtyEst + " chai exp");
+            delay = 20;
+            return;
+        }
+        if (++buyWait > 25) {
+            dumpSlots(mc, h, top, "Mua chai exp");
+            abort(mc, "Không nhận ra menu mua chai exp");
+        }
+    }
+
+    private static void tickThrow(MinecraftClient mc) {
+        if (mc.currentScreen != null) { closeScreen(mc); delay = 5; return; }
+        int lvl = mc.player.experienceLevel;
+        boolean inHand = mc.player.getOffHandStack().isOf(Items.EXPERIENCE_BOTTLE);
+        int idx = invIndexOf(mc, Items.EXPERIENCE_BOTTLE);
+        if (lvl >= xpTarget || throwLeft <= 0 || (!inHand && idx == -1)) {
+            restoreOffhand(mc);
+            xpPhase = 3;
+            delay = 40;
+            return;
+        }
+        if (!inHand) {
+            offSlot = idx < 9 ? 36 + idx : idx;
+            mc.interactionManager.clickSlot(0, offSlot, 40, SlotActionType.SWAP, mc.player);
+            delay = 4;
+            return;
+        }
+        mc.interactionManager.interactItem(mc.player, Hand.OFF_HAND);
+        throwLeft--;
+        delay = 0;
+    }
+
+    private static void dumpSlots(MinecraftClient mc, ScreenHandler h, int top, String label) {
+        StringBuilder sb = new StringBuilder("[Debug] " + label + ": ");
+        int shown = 0;
+        for (int i = 0; i < top && shown < 14; i++) {
+            ItemStack st = h.getSlot(i).getStack();
+            if (st.isEmpty()) continue;
+            sb.append(i).append("=").append(st.getName().getString()).append("; ");
+            shown++;
+        }
+        msg(mc, sb.toString());
+    }
 
     // ---------- tính số lượng cần lấy ----------
 
@@ -618,17 +889,6 @@ public class AutoPipeline {
         int haveB = count(h, top, h.slots.size(), Items.DIAMOND_BLOCK);
         int left = need - haveD - haveB * 9;
         return left <= 0 ? 0 : (left + 8) / 9;
-    }
-
-    private static int bookCap(MinecraftClient mc) {
-        int pieces = useCraft ? pieceList().size() : 0;
-        for (int i = 0; i < 36; i++) {
-            ItemStack st = mc.player.getInventory().getStack(i);
-            if (st.isEmpty() || st.isOf(Items.ELYTRA)) continue;
-            EquippableComponent eq = st.get(DataComponentTypes.EQUIPPABLE);
-            if (eq != null && eq.slot().isArmorSlot()) pieces++;
-        }
-        return Math.max(1, pieces);
     }
 
     private static String bookKey(ItemStack stack, String text) {
