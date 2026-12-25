@@ -322,7 +322,7 @@ public class AutoPipeline {
         // (c) menu chính: bấm "Đơn hàng của bạn"
         for (int i = 0; i < top; i++) {
             ItemStack s = h.getSlot(i).getStack();
-            if (!s.isEmpty() && nameOf(s).contains("don hang cua ban")) {
+                        if (!s.isEmpty() && isMyOrdersButton(s)) {
                 unknownTicks = 0;
                 click(mc, h, i, 0, SlotActionType.PICKUP);
                 delay = 12;
@@ -347,7 +347,11 @@ public class AutoPipeline {
             nextOrder(mc);
         }
     }
-
+    private static boolean isMyOrdersButton(ItemStack s) {
+        String n = nameOf(s).trim();
+        return n.equals("don hang cua ban") || loreOf(s).contains("xem don hang cua ban");
+    }
+    
     private static void nextOrder(MinecraftClient mc) {
         if (++reopens > 40) {
             finishOrderStage(mc, "Mở lại /order quá nhiều lần, dừng");
